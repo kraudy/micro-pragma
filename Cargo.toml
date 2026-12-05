@@ -1,0 +1,39 @@
+[package]
+name = "micro-pragma"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kraudy/micro-pragma"
+description = "Mini-PRAGMA (PRAGMA-Micro v2) hierarchical structured-event Transformer inference engine"
+
+[lib]
+name = "micro_pragma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pragma-cli"
+path = "src/bin/pragma_cli.rs"
+
+[[bin]]
+name = "pragma-server"
+path = "src/bin/pragma_server.rs"
+required-features = ["server"]
+
+[features]
+default = []
+server = ["dep:axum", "dep:tokio", "dep:mio", "dep:rust-pase"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+mio = { version = "1.2", optional = true, features = ["os-poll", "net", "os-ext"] }
+rust-pase = { path = "../rust-pase", default-features = false, optional = true }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "abort"
+strip = false

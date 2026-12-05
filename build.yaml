@@ -1,0 +1,31 @@
+protectedLibs:
+  - QSYS
+  - QSYS2
+  - QUSRSYS
+  - QGPL
+  - PUB400SYS
+  - QIWS
+  - GAMES400
+
+uploadFolders:
+  - /home/ROBKRAUDY/micro-pragma
+
+defaults:
+  OPTION: EVENTF
+  DBGVIEW: ALL
+
+targets:
+  curlib.PRGPROFILE.table.sql:
+    params:
+      SRCSTMF: ibmi/PRGPROFILE.table.sql
+      COMMIT: "*NONE"
+
+  curlib.PRG_EVENT.table.sql:
+    params:
+      SRCSTMF: ibmi/PRGEVENT.table.sql
+      COMMIT: "*NONE"
+
+  curlib.PRG_STAT.table.sql:
+    params:
+      SRCSTMF: ibmi/PRGSTAT.table.sql
+      COMMIT: "*NONE"
