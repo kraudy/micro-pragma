@@ -152,11 +152,12 @@ impl ClientStore {
         let n_past = ne_max.clamp(1, 256);
         let n_fut = future_slots.clamp(0, 64);
 
-        // Parameter order (8 params):
+        // Parameter order (10 params):
         //   1: client_id (profile), 2: t_eval (profile KNOWN_AT)
         //   3: client_id (events),  4: t_eval (events KNOWN_AT)
-        //   5: t_eval (past/future split), 6: t_eval (settled_at right-censor)
-        //   7: client_id (stats),   8: t_eval (stats AS_OF_TS & KNOWN_AT)
+        //   5: t_eval (past EVENT_TS <= ?), 6: t_eval (future EVENT_TS > ?)
+        //   7: client_id (stats),   8: t_eval (stats AS_OF_TS <= ?), 9: t_eval (stats KNOWN_AT <= ?)
+        //  10: t_eval (settled_at right-censor <= ?)
         let snapshot_sql = format!(
             "WITH \
              PROF_DEDUP AS ( \
@@ -166,37 +167,37 @@ impl ClientStore {
                WHERE CLIENT_ID = ? AND KNOWN_AT <= ? \
              ), \
              EVT_VISIBLE AS ( \
-               SELECT ID, EVENT_ID, EVENT_TS, KNOWN_AT, IS_SCHEDULED, SETTLED_AT, ATTR_KEY, ATTR_VAL, IS_OUTCOME \
+               SELECT ID, EVENT_ID, EVENT_TS, KNOWN_AT, IS_SCHEDULED, IS_OBLIGATION, SETTLED_AT, ATTR_KEY, ATTR_VAL, IS_OUTCOME \
                FROM {clean}.PRG_EVENT \
                WHERE CLIENT_ID = ? AND KNOWN_AT <= ? \
              ), \
              EVT_HEAD AS ( \
-               SELECT EVENT_ID, EVENT_TS, IS_SCHEDULED, SETTLED_AT \
+               SELECT EVENT_ID, EVENT_TS, IS_SCHEDULED, IS_OBLIGATION, SETTLED_AT \
                FROM ( \
-                 SELECT EVENT_ID, EVENT_TS, IS_SCHEDULED, SETTLED_AT, \
+                 SELECT EVENT_ID, EVENT_TS, IS_SCHEDULED, IS_OBLIGATION, SETTLED_AT, \
                         ROW_NUMBER() OVER (PARTITION BY EVENT_ID ORDER BY KNOWN_AT DESC, ID DESC) AS RN \
                  FROM EVT_VISIBLE \
                ) H \
                WHERE RN = 1 \
              ), \
              PAST_IDS AS ( \
-               SELECT EVENT_ID, EVENT_TS, 0 AS IS_FUT, SETTLED_AT \
+               SELECT EVENT_ID, EVENT_TS, 0 AS IS_FUT, IS_OBLIGATION, SETTLED_AT \
                FROM EVT_HEAD \
                WHERE EVENT_TS <= ? \
                ORDER BY EVENT_TS DESC, EVENT_ID DESC \
                FETCH FIRST {n_past} ROWS ONLY \
              ), \
              FUT_IDS AS ( \
-               SELECT EVENT_ID, EVENT_TS, 1 AS IS_FUT, CAST(NULL AS BIGINT) AS SETTLED_AT \
+               SELECT EVENT_ID, EVENT_TS, 1 AS IS_FUT, IS_OBLIGATION, CAST(NULL AS BIGINT) AS SETTLED_AT \
                FROM EVT_HEAD \
                WHERE IS_SCHEDULED = 1 AND EVENT_TS > ? \
                ORDER BY EVENT_TS ASC, EVENT_ID ASC \
                FETCH FIRST {n_fut} ROWS ONLY \
              ), \
              SEL_EVTS AS ( \
-               SELECT EVENT_ID, EVENT_TS, IS_FUT, SETTLED_AT FROM PAST_IDS \
+               SELECT EVENT_ID, EVENT_TS, IS_FUT, IS_OBLIGATION, SETTLED_AT FROM PAST_IDS \
                UNION ALL \
-               SELECT EVENT_ID, EVENT_TS, IS_FUT, SETTLED_AT FROM FUT_IDS \
+               SELECT EVENT_ID, EVENT_TS, IS_FUT, IS_OBLIGATION, SETTLED_AT FROM FUT_IDS \
              ), \
              EVT_ATTRS AS ( \
                SELECT E.EVENT_ID, E.ATTR_KEY, E.ATTR_VAL, E.IS_OUTCOME, \
@@ -212,20 +213,24 @@ impl ClientStore {
              ) \
              SELECT 'P' AS KIND, CAST('' AS VARCHAR(64)) AS EVENT_ID, COALESCE(MILESTONE_TS, 0) AS TS_VAL, \
                     CASE WHEN MILESTONE_TS IS NULL THEN 0 ELSE 1 END AS FLAG_A, \
+                    0 AS FLAG_B, \
                     CAST(NULL AS BIGINT) AS SETTLED_VAL, \
                     ATTR_KEY AS KEY_COL, ATTR_VAL AS VAL_COL \
              FROM PROF_DEDUP WHERE RN = 1 \
              UNION ALL \
              SELECT 'E' AS KIND, S.EVENT_ID, S.EVENT_TS AS TS_VAL, S.IS_FUT AS FLAG_A, \
+                    S.IS_OBLIGATION AS FLAG_B, \
                     S.SETTLED_AT AS SETTLED_VAL, \
                     A.ATTR_KEY AS KEY_COL, A.ATTR_VAL AS VAL_COL \
              FROM SEL_EVTS S \
-             INNER JOIN EVT_ATTRS A ON A.EVENT_ID = S.EVENT_ID AND A.RN = 1 \
-             WHERE (S.IS_FUT = 0 AND (A.IS_OUTCOME = 0 OR (S.SETTLED_AT IS NOT NULL AND S.SETTLED_AT <= ?))) \
-                OR (S.IS_FUT = 1 AND A.IS_OUTCOME = 0) \
+             LEFT JOIN EVT_ATTRS A ON A.EVENT_ID = S.EVENT_ID AND A.RN = 1 \
+               AND ( \
+                 (S.IS_FUT = 0 AND (A.IS_OUTCOME = 0 OR (S.IS_OBLIGATION = 0 AND S.SETTLED_AT IS NULL) OR (S.SETTLED_AT IS NOT NULL AND S.SETTLED_AT <= ?))) \
+                 OR (S.IS_FUT = 1 AND A.IS_OUTCOME = 0) \
+               ) \
              UNION ALL \
              SELECT 'S' AS KIND, CAST('' AS VARCHAR(64)) AS EVENT_ID, CAST(0 AS BIGINT) AS TS_VAL, \
-                    0 AS FLAG_A, CAST(NULL AS BIGINT) AS SETTLED_VAL, \
+                    0 AS FLAG_A, 0 AS FLAG_B, CAST(NULL AS BIGINT) AS SETTLED_VAL, \
                     STAT_KEY AS KEY_COL, VARCHAR(STAT_VAL) AS VAL_COL \
              FROM STAT_DEDUP WHERE RN = 1 \
              ORDER BY KIND ASC, TS_VAL ASC, EVENT_ID ASC, KEY_COL ASC"
@@ -333,6 +338,11 @@ impl ClientStore {
                         .and_then(|v| v.as_deref())
                         .map(|s| s.trim() == "1")
                         .unwrap_or(false);
+                    let is_obligation = res
+                        .get(idx, "FLAG_B")
+                        .and_then(|v| v.as_deref())
+                        .map(|s| s.trim() == "1")
+                        .unwrap_or(false);
                     let settled_at = res
                         .get(idx, "SETTLED_VAL")
                         .and_then(|v| v.as_deref())
@@ -352,6 +362,7 @@ impl ClientStore {
                             settled_at,
                             known_at: None,
                             scheduled_future: is_fut,
+                            is_obligation,
                         });
                         p
                     };

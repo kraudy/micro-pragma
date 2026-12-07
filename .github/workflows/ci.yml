@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  rust-and-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests and build pragma-cli
+        run: |
+          cargo test
+          cargo build --release --bin pragma-cli
+          cargo check --features server --bin pragma-server
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU-only PyTorch and micro-pragma
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch numpy scikit-learn
+          pip install --no-deps -e python
+
+      - name: Run Python verification and PyTorch <-> Rust parity gate
+        run: python python/verify.py --rust-cli target/release/pragma-cli
+
+      - name: Smoke-test micro-pragma-train CLI (CSV ingestion, resume, parity)
+        run: |
+          python - <<'PY'
+          import csv, shutil, subprocess
+          from pathlib import Path
+
+          tmp = Path("/tmp/ci_csv_smoke")
+          shutil.rmtree(tmp, ignore_errors=True)
+          d, o = tmp / "data", tmp / "out"
+          d.mkdir(parents=True)
+          with (d / "labels.csv").open("w", newline="") as f:
+              w = csv.writer(f)
+              w.writerow(["CLIENT_ID", "T_EVAL", "default_30d"])
+              for i in range(30):
+                  w.writerow([f"C{i:03d}", 1767225600 + i * 86400, i % 2])
+          with (d / "prg_event.csv").open("w", newline="") as f:
+              w = csv.writer(f)
+              w.writerow(["ID", "CLIENT_ID", "EVENT_ID", "EVENT_TS", "KNOWN_AT", "IS_SCHEDULED", "IS_OBLIGATION", "SETTLED_AT", "ATTR_KEY", "ATTR_VAL", "IS_OUTCOME"])
+              for i in range(30):
+                  ts = 1767000000
+                  w.writerow([i * 2 + 1, f"C{i:03d}", "E1", ts, ts, 0, 1, "", "event_type", "INVOICE", 0])
+                  w.writerow([i * 2 + 2, f"C{i:03d}", "E1", ts, ts, 0, 1, "", "settlement_status", "PAID", 1])
+          for ep, extra in ((1, []), (2, ["--resume", "--rust-cli", "target/release/pragma-cli"])):
+              subprocess.run(
+                  ["micro-pragma-train", "--data-dir", str(d), "--output-dir", str(o),
+                   "--unsettled-marker", "status=UNSETTLED", "--epochs", str(ep), "--batch-size", "16", "--threads", "2", *extra],
+                  check=True,
+              )
+          PY

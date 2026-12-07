@@ -18,7 +18,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import log_loss
+from sklearn.metrics import average_precision_score, brier_score_loss, log_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 import torch
 from torch import Tensor
@@ -198,13 +198,89 @@ def _lr_multiplier(
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
 
+@torch.no_grad()
+def _evaluate_mem_loss(
+    model: MiniPragmaBackbone,
+    head: SparseMLMHead,
+    dataset: NpzTimelineDataset,
+    active_vocab_size: int,
+    cfg: PretrainConfig,
+    device: torch.device,
+) -> float:
+    """Compute deterministic validation MEM cross-entropy loss without updating weights."""
+    was_model_train = model.training
+    was_head_train = head.training
+    model.eval()
+    head.eval()
+
+    np_rng = np.random.default_rng(cfg.seed + 10_000)
+    torch_gen = torch.Generator(device=device)
+    torch_gen.manual_seed(cfg.seed + 10_000)
+
+    loss_sum = 0.0
+    masked_total = 0
+    for batch in dataset.iter_bucketed_batches(
+        batch_size=cfg.batch_size, jitter=0.0, rng=np_rng
+    ):
+        ka = batch["ka"].to(device)
+        va = batch["va"].to(device)
+        ta = batch["ta"].to(device)
+        ke = batch["ke"].to(device)
+        ve = batch["ve"].to(device)
+        te = batch["te"].to(device)
+        ce = batch["ce"].to(device)
+
+        ve_corrupt, mask = apply_mem_masking(
+            ke=ke,
+            ve=ve,
+            key_vocab_size=model.config.key_vocab_size,
+            p_tok=cfg.p_tok,
+            p_evt=cfg.p_evt,
+            p_key=cfg.p_key,
+            p_mask_token=cfg.p_mask_token,
+            generator=torch_gen,
+        )
+        if not bool(mask.any().item()):
+            continue
+
+        zh, z_evt_tokens, _ = model(
+            ka, va, ta, ke, ve_corrupt, te, ce, need_token_states=True
+        )
+        assert z_evt_tokens is not None
+        logits, coords = head(z_evt_tokens, zh, mask)
+        targets = ve[coords[:, 0], coords[:, 1], coords[:, 2]].long()
+
+        valid_tgt = targets < active_vocab_size
+        if not bool(valid_tgt.all().item()):
+            logits = logits[valid_tgt]
+            targets = targets[valid_tgt]
+            if targets.numel() == 0:
+                continue
+
+        loss = F.cross_entropy(logits, targets, label_smoothing=cfg.label_smoothing)
+        n_m = int(targets.numel())
+        loss_sum += float(loss.item()) * n_m
+        masked_total += n_m
+
+    if was_model_train:
+        model.train()
+    if was_head_train:
+        head.train()
+    return loss_sum / max(1, masked_total)
+
+
 def pretrain_backbone(
     model: MiniPragmaBackbone,
     dataset: NpzTimelineDataset,
     active_vocab_size: int,
     train_cfg: PretrainConfig | None = None,
+    val_dataset: NpzTimelineDataset | None = None,
+    checkpoint_path: str | Path | None = None,
+    resume: bool = False,
+    log_progress: bool = False,
+    checkpoint_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run CPU-optimized self-supervised MEM pretraining (§5)."""
+    """Run CPU-optimized self-supervised MEM pretraining with optional validation & checkpointing."""
     cfg = train_cfg or PretrainConfig()
     configure_cpu_threads(cfg.num_threads)
 
@@ -233,18 +309,52 @@ def pretrain_backbone(
         ),
     )
 
+    epoch_losses: list[float] = []
+    val_losses: list[float] = []
+    global_step = 0
+    start_epoch = 0
+
     np_rng = np.random.default_rng(cfg.seed)
     torch_gen = torch.Generator(device=device)
     torch_gen.manual_seed(cfg.seed)
 
+    ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
+    expected_meta = dict(checkpoint_meta) if checkpoint_meta is not None else None
+    if resume and ckpt_file is not None and ckpt_file.exists():
+        ckpt = torch.load(ckpt_file, map_location=device, weights_only=False)
+        saved_meta = ckpt.get("checkpoint_meta")
+        if expected_meta is not None and saved_meta != expected_meta:
+            raise ValueError(
+                f"Checkpoint {ckpt_file} does not match current tokenizer/schema/config "
+                f"(saved={saved_meta}, current={expected_meta}). Remove the checkpoint or use a new output directory."
+            )
+        model.load_state_dict(ckpt["model_state_dict"])
+        head.load_state_dict(ckpt["head_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if "np_rng_state" in ckpt:
+            np_rng.bit_generator.state = ckpt["np_rng_state"]
+        if "torch_gen_state" in ckpt:
+            torch_gen.set_state(ckpt["torch_gen_state"])
+        if "torch_global_rng_state" in ckpt:
+            torch.set_rng_state(ckpt["torch_global_rng_state"])
+        epoch_losses = [float(x) for x in ckpt.get("epoch_losses", [])]
+        val_losses = [float(x) for x in ckpt.get("val_losses", [])]
+        global_step = int(ckpt.get("global_step", 0))
+        start_epoch = int(ckpt.get("epoch", -1)) + 1
+        if log_progress:
+            print(
+                f"[resume] Loaded checkpoint {ckpt_file} at epoch {start_epoch}/{cfg.epochs} "
+                f"(steps={global_step})",
+                flush=True,
+            )
+
     model.train()
     head.train()
-
-    epoch_losses: list[float] = []
-    global_step = 0
     t0 = time.perf_counter()
 
-    for _epoch in range(cfg.epochs):
+    for epoch in range(start_epoch, cfg.epochs):
+        ep_t0 = time.perf_counter()
         loss_sum = 0.0
         masked_total = 0
 
@@ -302,11 +412,52 @@ def pretrain_backbone(
             masked_total += n_m
             global_step += 1
 
-        epoch_losses.append(loss_sum / max(1, masked_total))
+        train_loss = loss_sum / max(1, masked_total)
+        epoch_losses.append(train_loss)
+
+        val_loss: float | None = None
+        if val_dataset is not None and len(val_dataset) > 0:
+            val_loss = _evaluate_mem_loss(
+                model, head, val_dataset, active_vocab_size, cfg, device
+            )
+            val_losses.append(val_loss)
+
+        if ckpt_file is not None:
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = ckpt_file.with_suffix(ckpt_file.suffix + ".tmp")
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "model_state_dict": model.state_dict(),
+                    "head_state_dict": head.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                    "np_rng_state": np_rng.bit_generator.state,
+                    "torch_gen_state": torch_gen.get_state(),
+                    "torch_global_rng_state": torch.get_rng_state(),
+                    "checkpoint_meta": expected_meta,
+                    "epoch_losses": epoch_losses,
+                    "val_losses": val_losses,
+                },
+                tmp_path,
+            )
+            os.replace(tmp_path, ckpt_file)
+
+        if log_progress:
+            ep_sec = time.perf_counter() - ep_t0
+            cur_lr = optimizer.param_groups[0]["lr"]
+            val_msg = f" val_loss={val_loss:.4f}" if val_loss is not None else ""
+            print(
+                f"[epoch {epoch + 1:02d}/{cfg.epochs:02d}] "
+                f"train_loss={train_loss:.4f}{val_msg} lr={cur_lr:.2e} ({ep_sec:.1f}s)",
+                flush=True,
+            )
 
     elapsed = time.perf_counter() - t0
     return {
         "epoch_losses": epoch_losses,
+        "val_losses": val_losses,
         "steps": global_step,
         "elapsed_sec": elapsed,
     }
@@ -424,9 +575,12 @@ def fit_hybrid_head(
     cv_folds: int = 3,
     seed: int = 42,
 ) -> HybridHead:
-    """Grid-search L2-regularized L-BFGS logistic regression over (C, alpha) (§6.2).
+    """Grid-search L2-regularized L-BFGS binary logistic regression over (C, alpha).
 
     Folds alpha directly into w_pragma = alpha * w_clf_pragma at export time.
+    For temporal or multi-snapshot entity data, pass explicit time/entity-aware
+    validation arrays (x_stat_val, p_vec_val, y_val); the fallback CV uses shuffled
+    StratifiedKFold when no validation split is provided.
     """
     x_tr = np.asarray(x_stat_train, dtype=np.float64)
     p_tr = np.asarray(p_vec_train, dtype=np.float64)
@@ -535,3 +689,28 @@ def fit_hybrid_head(
         best_alpha=best_alpha,
         val_logloss=best_loss,
     )
+
+
+def evaluate_binary_head(
+    head: HybridHead,
+    x_stat: np.ndarray,
+    p_vec: np.ndarray,
+    y: np.ndarray,
+) -> dict[str, Any]:
+    """Evaluate a binary HybridHead with logloss, Brier score, ROC-AUC, and PR-AUC."""
+    x = np.asarray(x_stat, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    p = np.asarray(p_vec, dtype=np.float64)
+    y_true = np.asarray(y, dtype=np.int64)
+    probs = np.asarray(head.predict_proba(x, p), dtype=np.float64)
+
+    has_both = bool(np.any(y_true == 0) and np.any(y_true == 1))
+    return {
+        "n_samples": int(y_true.shape[0]),
+        "pos_rate": float(y_true.mean()) if y_true.size > 0 else 0.0,
+        "logloss": float(log_loss(y_true, probs, labels=[0, 1])) if y_true.size > 0 else 0.0,
+        "brier": float(brier_score_loss(y_true, probs)) if y_true.size > 0 else 0.0,
+        "roc_auc": float(roc_auc_score(y_true, probs)) if has_both else None,
+        "pr_auc": float(average_precision_score(y_true, probs)) if has_both else None,
+    }

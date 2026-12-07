@@ -234,6 +234,7 @@ def export_metadata(
         "key_names": tok_meta["key_names"],
         "numerical_keys": tok_meta["numerical_keys"],
         "text_keys": tok_meta["text_keys"],
+        "max_text_words": tok_meta["max_text_words"],
         "quantiles": tok_meta["quantiles"],
         "token_to_id": tok_meta["token_to_id"],
         "temporal_policy": tok_meta["temporal_policy"],

@@ -287,6 +287,7 @@ dependencies = [
 [[package]]
 name = "rust-pase"
 version = "0.1.0"
+source = "git+https://github.com/kraudy/rust-pase?rev=2bfb4270c7a75d9ba3e1c17d39e2c50c22bdbb62#2bfb4270c7a75d9ba3e1c17d39e2c50c22bdbb62"
 dependencies = [
  "mio",
  "serde",

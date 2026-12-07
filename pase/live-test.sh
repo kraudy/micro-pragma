@@ -3,7 +3,7 @@ set -e
 export PATH=/QOpenSys/pkgs/bin:/QOpenSys/usr/bin:$PATH
 
 WORK_DIR=${WORK_DIR:-$HOME/micro-pragma}
-APP_LIB=${APP_LIB:-ROBKRAUDY1}
+APP_LIB=${APP_LIB:?APP_LIB must be set to your IBM i library (e.g. APP_LIB=MYLIB)}
 PORT=${PORT:-18123}
 BASE_URL="http://127.0.0.1:$PORT"
 LOG_FILE="$WORK_DIR/live-test.log"
@@ -88,23 +88,27 @@ qsh -c "db2 \"INSERT INTO $APP_LIB.PRG_PROFILE (CLIENT_ID, ATTR_KEY, ATTR_VAL, M
 # Events:
 #  - E1 (past settled <= T_eval): amount revised (100 -> 150 at newer KNOWN_AT <= T_eval), settlement_status=PAID
 #  - E2 (past right-censored: due <= T_eval, settled > T_eval): outcome attrs MUST be stripped & unsettled_marker injected
+#  - E2B (live open obligation: IS_OBLIGATION=1, SETTLED_AT IS NULL): outcome attrs stripped & unsettled_marker injected
 #  - E3 (ex-ante scheduled future: IS_SCHEDULED=1, EVENT_TS > T_eval, KNOWN_AT <= T_eval): outcome attr MUST be stripped
 #  - E4 (post-T_eval observed event: IS_SCHEDULED=0, EVENT_TS > T_eval): MUST NOT appear
 #  - E5 (retrospective knowledge leak: EVENT_TS <= T_eval, KNOWN_AT > T_eval): MUST NOT appear
-qsh -c "db2 \"INSERT INTO $APP_LIB.PRG_EVENT (CLIENT_ID, EVENT_ID, EVENT_TS, KNOWN_AT, IS_SCHEDULED, SETTLED_AT, ATTR_KEY, ATTR_VAL, IS_OUTCOME) VALUES \
-  ('PRG_TEST_01', 'E1', 1759000000, 1759000000, 0, 1759000300, 'event_type', 'PAYMENT', 0), \
-  ('PRG_TEST_01', 'E1', 1759000000, 1759000000, 0, 1759000300, 'channel', 'APP', 0), \
-  ('PRG_TEST_01', 'E1', 1759000000, 1759000000, 0, 1759000300, 'amount', '100.00', 0), \
-  ('PRG_TEST_01', 'E1', 1759000000, 1759001000, 0, 1759000300, 'amount', '150.00', 0), \
-  ('PRG_TEST_01', 'E1', 1759000000, 1759000300, 0, 1759000300, 'settlement_status', 'PAID', 1), \
-  ('PRG_TEST_01', 'E2', 1760400000, 1760400000, 0, 1760600000, 'event_type', 'INVOICE', 0), \
-  ('PRG_TEST_01', 'E2', 1760400000, 1760400000, 0, 1760600000, 'amount', '220.00', 0), \
-  ('PRG_TEST_01', 'E2', 1760400000, 1760400000, 0, 1760600000, 'settlement_status', 'PAID', 1), \
-  ('PRG_TEST_01', 'E3', 1762000000, 1758000000, 1, NULL,       'event_type', 'SCHEDULED_DUE', 0), \
-  ('PRG_TEST_01', 'E3', 1762000000, 1758000000, 1, NULL,       'amount', '300.00', 0), \
-  ('PRG_TEST_01', 'E3', 1762000000, 1758000000, 1, NULL,       'settlement_status', 'FUTURE_LEAK', 1), \
-  ('PRG_TEST_01', 'E4', 1760600000, 1760600000, 0, 1760600300, 'event_type', 'PAYMENT', 0), \
-  ('PRG_TEST_01', 'E5', 1760100000, 1760900000, 0, 1760100300, 'event_type', 'FEE', 0)\"" >/dev/null
+qsh -c "db2 \"INSERT INTO $APP_LIB.PRG_EVENT (CLIENT_ID, EVENT_ID, EVENT_TS, KNOWN_AT, IS_SCHEDULED, IS_OBLIGATION, SETTLED_AT, ATTR_KEY, ATTR_VAL, IS_OUTCOME) VALUES \
+  ('PRG_TEST_01', 'E1',  1759000000, 1759000000, 0, 1, 1759000300, 'event_type', 'PAYMENT', 0), \
+  ('PRG_TEST_01', 'E1',  1759000000, 1759000000, 0, 1, 1759000300, 'channel', 'APP', 0), \
+  ('PRG_TEST_01', 'E1',  1759000000, 1759000000, 0, 1, 1759000300, 'amount', '100.00', 0), \
+  ('PRG_TEST_01', 'E1',  1759000000, 1759001000, 0, 1, 1759000300, 'amount', '150.00', 0), \
+  ('PRG_TEST_01', 'E1',  1759000000, 1759000300, 0, 1, 1759000300, 'settlement_status', 'PAID', 1), \
+  ('PRG_TEST_01', 'E2',  1760400000, 1760400000, 0, 1, 1760600000, 'event_type', 'INVOICE', 0), \
+  ('PRG_TEST_01', 'E2',  1760400000, 1760400000, 0, 1, 1760600000, 'amount', '220.00', 0), \
+  ('PRG_TEST_01', 'E2',  1760400000, 1760400000, 0, 1, 1760600000, 'settlement_status', 'PAID', 1), \
+  ('PRG_TEST_01', 'E2B', 1760450000, 1760450000, 0, 1, NULL,       'event_type', 'INVOICE', 0), \
+  ('PRG_TEST_01', 'E2B', 1760450000, 1760450000, 0, 1, NULL,       'amount', '180.00', 0), \
+  ('PRG_TEST_01', 'E2B', 1760450000, 1760450000, 0, 1, NULL,       'settlement_status', 'SHOULD_STRIP', 1), \
+  ('PRG_TEST_01', 'E3',  1762000000, 1758000000, 1, 1, NULL,       'event_type', 'SCHEDULED_DUE', 0), \
+  ('PRG_TEST_01', 'E3',  1762000000, 1758000000, 1, 1, NULL,       'amount', '300.00', 0), \
+  ('PRG_TEST_01', 'E3',  1762000000, 1758000000, 1, 1, NULL,       'settlement_status', 'FUTURE_LEAK', 1), \
+  ('PRG_TEST_01', 'E4',  1760600000, 1760600000, 0, 0, 1760600300, 'event_type', 'PAYMENT', 0), \
+  ('PRG_TEST_01', 'E5',  1760100000, 1760900000, 0, 0, 1760100300, 'event_type', 'FEE', 0)\"" >/dev/null
 
 # Stats: valid snapshot as of T_eval + retrospective restatement (AS_OF_TS <= T_eval, KNOWN_AT > T_eval) that MUST NOT leak!
 qsh -c "db2 \"INSERT INTO $APP_LIB.PRG_STAT (CLIENT_ID, AS_OF_TS, KNOWN_AT, STAT_KEY, STAT_VAL) VALUES \
@@ -194,7 +198,7 @@ with urllib.request.urlopen(f"{base}/clients/PRG_TEST_01/score?t_eval={t_eval}&i
     db_res = json.loads(r.read().decode())
     assert r.status == 200
     assert db_res["client_id"] == "PRG_TEST_01"
-    assert db_res["n_events"] == 3, f"expected 3 events (E1, E2, E3), got {db_res['n_events']}"
+    assert db_res["n_events"] == 4, f"expected 4 events (E1, E2, E2B, E3), got {db_res['n_events']}"
     assert len(db_res["embedding"]) == 384
     print(f"[PASS] GET /clients/PRG_TEST_01/score: n_events={db_res['n_events']}, latency_us={db_res['latency_us']}, scores={db_res['scores']}")
 
@@ -210,9 +214,10 @@ expected_tl = {
         {"key": "segment", "value": "RETAIL"},
     ],
     "events": [
-        {"timestamp": 1759000000.0, "settled_at": 1759000300.0, "attrs": {"event_type": "PAYMENT", "channel": "APP", "amount": "150.00", "settlement_status": "PAID"}},
-        {"timestamp": 1760400000.0, "settled_at": 1760600000.0, "attrs": {"event_type": "INVOICE", "amount": "220.00", "settlement_status": "PAID"}},
-        {"timestamp": 1762000000.0, "scheduled_future": True, "attrs": {"event_type": "SCHEDULED_DUE", "amount": "300.00", "settlement_status": "FUTURE_LEAK"}},
+        {"timestamp": 1759000000.0, "is_obligation": True, "settled_at": 1759000300.0, "attrs": {"event_type": "PAYMENT", "channel": "APP", "amount": "150.00", "settlement_status": "PAID"}},
+        {"timestamp": 1760400000.0, "is_obligation": True, "settled_at": 1760600000.0, "attrs": {"event_type": "INVOICE", "amount": "220.00", "settlement_status": "PAID"}},
+        {"timestamp": 1760450000.0, "is_obligation": True, "attrs": {"event_type": "INVOICE", "amount": "180.00", "settlement_status": "SHOULD_STRIP"}},
+        {"timestamp": 1762000000.0, "scheduled_future": True, "is_obligation": True, "attrs": {"event_type": "SCHEDULED_DUE", "amount": "300.00", "settlement_status": "FUTURE_LEAK"}},
     ],
     "stats": {
         "n_past_events": 2.0,

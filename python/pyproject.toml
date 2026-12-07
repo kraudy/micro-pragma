@@ -4,14 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "micro-pragma"
-version = "0.2.0"
+version = "0.1.0"
 description = "Mini-PRAGMA (PRAGMA-Micro v2): hierarchical structured-event Transformer for CPU pretraining and pure-Rust inference"
-requires-python = ">=3.11,<3.13"
+license = "MIT"
+requires-python = ">=3.11"
 dependencies = [
-    "torch>=2.2,<2.7",
-    "numpy>=1.26,<3.0",
-    "scikit-learn>=1.4,<2.0",
+    "torch>=2.2",
+    "numpy>=1.26",
+    "scikit-learn>=1.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kraudy/micro-pragma"
+Repository = "https://github.com/kraudy/micro-pragma"
+
+[project.scripts]
+micro-pragma-train = "micro_pragma.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

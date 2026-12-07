@@ -16,7 +16,11 @@ pub const VAL_MILE_ACTIVE: u16 = 5;
 pub const VAL_MILE_FUTURE: u16 = 6;
 
 fn default_future_slots() -> usize {
-    4
+    8
+}
+
+fn default_max_text_words() -> usize {
+    2
 }
 
 fn default_calendar_dim() -> usize {
@@ -87,6 +91,8 @@ pub struct Metadata {
     pub numerical_keys: Vec<String>,
     #[serde(default)]
     pub text_keys: Vec<String>,
+    #[serde(default = "default_max_text_words")]
+    pub max_text_words: usize,
     #[serde(default)]
     pub quantiles: HashMap<String, Vec<f64>>,
     pub token_to_id: HashMap<String, u16>,
@@ -125,6 +131,9 @@ impl Metadata {
         }
         if c.max_profile_tokens < 1 || c.max_event_tokens < 1 || c.ne_max < 1 {
             return Err("sequence geometry bounds must be >= 1".into());
+        }
+        if self.max_text_words < 1 {
+            return Err("max_text_words must be >= 1".into());
         }
         let pool_dim = c.d_model * 3;
         for (name, h) in &self.heads {
@@ -239,6 +248,11 @@ pub struct TimelineEvent {
     /// Defaults to `false` so unmarked post-`t_eval` observations never leak as future schedules.
     #[serde(default)]
     pub scheduled_future: bool,
+    /// Marks an event with a settlement lifecycle (e.g. invoice/installment). When `true` and
+    /// `settled_at` is `None`, the obligation is still open as of `t_eval`, so outcome keys are
+    /// stripped and `unsettled_marker` is injected (matching historical `settled_at > t_eval`).
+    #[serde(default)]
+    pub is_obligation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +422,7 @@ pub struct Tokenizer {
     word_to_id: HashMap<String, u16>,
     unsettled_marker: Option<(u16, u16)>,
     stat_names: Vec<String>,
+    max_text_words: usize,
     max_profile_tokens: usize,
     max_event_tokens: usize,
     ne_max: usize,
@@ -514,6 +529,7 @@ impl Tokenizer {
             word_to_id,
             unsettled_marker,
             stat_names: meta.stat_names.clone(),
+            max_text_words: meta.max_text_words,
             max_profile_tokens: meta.config.max_profile_tokens,
             max_event_tokens: meta.config.max_event_tokens,
             ne_max: meta.config.ne_max,
@@ -552,7 +568,7 @@ impl Tokenizer {
                 let AttrValue::Text(text) = value else {
                     return;
                 };
-                for_each_text_word(text, 2, |w| {
+                for_each_text_word(text, self.max_text_words, |w| {
                     if keys_out.len() < max_len {
                         let vid = self.word_to_id.get(w).copied().unwrap_or(VAL_UNK);
                         keys_out.push(compiled.id);
@@ -714,10 +730,11 @@ impl Tokenizer {
         for (_, ev) in selected_past.iter().chain(selected_future.iter()) {
             let is_future = ev.timestamp > timeline.t_eval;
             let right_censored = !is_future
-                && ev
+                && (ev
                     .settled_at
                     .map(|sa| sa.is_finite() && sa > timeline.t_eval)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || (ev.is_obligation && ev.settled_at.is_none()));
             let strip_outcomes = is_future || right_censored;
 
             let marker_key_id = if right_censored {
@@ -816,5 +833,119 @@ mod tests {
         assert_eq!(unix_to_utc_calendar(0.0), (0, 3, 1));
         // 2026-12-03 15:30:00 UTC -> Thursday (dow=3), dom=3, hour=15
         assert_eq!(unix_to_utc_calendar(1_796_311_800.0), (15, 3, 3));
+    }
+
+    #[test]
+    fn max_text_words_and_open_obligation_behavior() {
+        let mut token_to_id = HashMap::new();
+        token_to_id.insert("TXT:ALPHA".into(), 10);
+        token_to_id.insert("TXT:BETA".into(), 11);
+        token_to_id.insert("TXT:GAMMA".into(), 12);
+        token_to_id.insert("CAT:settlement_status=PAID".into(), 13);
+        token_to_id.insert("CAT:status=UNSETTLED".into(), 14);
+        token_to_id.insert("CAT:event_type=INVOICE".into(), 15);
+
+        let meta = Metadata {
+            config: ModelConfig {
+                key_vocab_size: 16,
+                value_vocab_size: 32,
+                d_model: 16,
+                n_heads: 2,
+                d_ffn: 32,
+                n_profile_layers: 1,
+                n_event_layers: 1,
+                n_history_layers: 1,
+                max_profile_tokens: 8,
+                max_event_tokens: 10,
+                ne_max: 8,
+                future_slots: 8,
+                calendar_dim: 6,
+                rope_theta: 10_000.0,
+                rope_log_scale: 8.0,
+                layernorm_eps: 1e-5,
+            },
+            key_names: vec![
+                "[PAD]".into(),
+                "[CLS]".into(),
+                "memo".into(),
+                "event_type".into(),
+                "settlement_status".into(),
+                "status".into(),
+            ],
+            numerical_keys: vec![],
+            text_keys: vec!["memo".into()],
+            max_text_words: 3,
+            quantiles: HashMap::new(),
+            token_to_id,
+            temporal_policy: TemporalPolicy {
+                outcome_keys: vec!["settlement_status".into()],
+                excluded_keys: vec![],
+                unsettled_marker: Some(("status".into(), "UNSETTLED".into())),
+            },
+            stat_names: vec![],
+            heads: HashMap::new(),
+        };
+
+        let tok = Tokenizer::from_metadata(&meta);
+        let tl = EntityTimeline {
+            t_eval: 1000.0,
+            profile: vec![],
+            events: vec![
+                // Open obligation: is_obligation=true, settled_at=None -> strips outcome & injects marker
+                TimelineEvent {
+                    timestamp: 900.0,
+                    hour: None,
+                    dow: None,
+                    dom: None,
+                    attrs: vec![
+                        EventAttr {
+                            key: "event_type".into(),
+                            value: AttrValue::Text("INVOICE".into()),
+                        },
+                        EventAttr {
+                            key: "memo".into(),
+                            value: AttrValue::Text("alpha beta gamma delta".into()),
+                        },
+                        EventAttr {
+                            key: "settlement_status".into(),
+                            value: AttrValue::Text("PAID".into()),
+                        },
+                    ],
+                    settled_at: None,
+                    known_at: None,
+                    scheduled_future: false,
+                    is_obligation: true,
+                },
+                // Ordinary non-obligation event with settled_at=None -> keeps attrs, no marker
+                TimelineEvent {
+                    timestamp: 950.0,
+                    hour: None,
+                    dow: None,
+                    dom: None,
+                    attrs: vec![
+                        EventAttr {
+                            key: "event_type".into(),
+                            value: AttrValue::Text("INVOICE".into()),
+                        },
+                        EventAttr {
+                            key: "settlement_status".into(),
+                            value: AttrValue::Text("PAID".into()),
+                        },
+                    ],
+                    settled_at: None,
+                    known_at: None,
+                    scheduled_future: false,
+                    is_obligation: false,
+                },
+            ],
+            stats: StatsInput::default(),
+        };
+
+        let enc = tok.tokenize(&tl);
+        assert_eq!(enc.events.len(), 2);
+        // Event 0: [EVT], INVOICE(15), ALPHA(10), BETA(11), GAMMA(12), UNSETTLED(14) — PAID(13) stripped
+        assert_eq!(enc.events[0].vals, vec![VAL_EVT, 15, 10, 11, 12, 14]);
+        // Event 1: [EVT], INVOICE(15), PAID(13) — no UNSETTLED(14)
+        assert_eq!(enc.events[1].vals, vec![VAL_EVT, 15, 13]);
     }
 }

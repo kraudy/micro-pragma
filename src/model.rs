@@ -926,6 +926,7 @@ mod tests {
             key_names: vec!["[PAD]".into(), "[CLS]".into()],
             numerical_keys: vec![],
             text_keys: vec![],
+            max_text_words: 2,
             quantiles: HashMap::new(),
             token_to_id: HashMap::new(),
             temporal_policy: TemporalPolicy::default(),

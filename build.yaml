@@ -8,7 +8,7 @@ protectedLibs:
   - GAMES400
 
 uploadFolders:
-  - /home/ROBKRAUDY/micro-pragma
+  - /home/YOURUSER/micro-pragma
 
 defaults:
   OPTION: EVENTF

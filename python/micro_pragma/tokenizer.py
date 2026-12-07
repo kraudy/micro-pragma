@@ -75,6 +75,8 @@ def extract_text_words(text: str, max_words: int = 2) -> list[str]:
     - Truncate remaining tokens to 12 characters
     - Keep up to max_words (default 2) tokens
     """
+    if max_words <= 0:
+        return []
     words: list[str] = []
     for raw in _TEXT_TOKEN_RE.findall(str(text).upper()):
         if raw.isdigit() and len(raw) >= 4:
@@ -144,6 +146,7 @@ class EventRecord:
     settled_at: float | None = None
     known_at: float | None = None
     scheduled_future: bool = False
+    is_obligation: bool = False
     hour: int | None = None
     dow: int | None = None
     dom: int | None = None
@@ -173,6 +176,8 @@ class EventRecord:
             out["known_at"] = float(self.known_at)
         if self.scheduled_future:
             out["scheduled_future"] = True
+        if self.is_obligation:
+            out["is_obligation"] = True
         return out
 
     @classmethod
@@ -189,6 +194,7 @@ class EventRecord:
                 float(data["known_at"]) if data.get("known_at") is not None else None
             ),
             scheduled_future=bool(data.get("scheduled_future", False)),
+            is_obligation=bool(data.get("is_obligation", False)),
             hour=int(data["hour"]) if data.get("hour") is not None else None,
             dow=int(data["dow"]) if data.get("dow") is not None else None,
             dom=int(data["dom"]) if data.get("dom") is not None else None,
@@ -270,7 +276,9 @@ def apply_point_in_time_filter(
         if evt.known_at is not None and evt.known_at > t_eval:
             continue
         if evt.timestamp <= t_eval:
-            right_censored = evt.settled_at is not None and evt.settled_at > t_eval
+            right_censored = (
+                evt.settled_at is not None and evt.settled_at > t_eval
+            ) or (evt.is_obligation and evt.settled_at is None)
             cleaned: dict[str, Any] = {}
             for k, v in evt.attrs.items():
                 if k in excluded_set:
@@ -289,6 +297,7 @@ def apply_point_in_time_filter(
                     settled_at=evt.settled_at if not right_censored else None,
                     known_at=evt.known_at,
                     scheduled_future=False,
+                    is_obligation=evt.is_obligation,
                     hour=evt.hour,
                     dow=evt.dow,
                     dom=evt.dom,
@@ -340,6 +349,8 @@ class PragmaTokenizer:
         txt_min_freq: int = 3,
         max_text_words: int = 2,
     ) -> None:
+        if max_text_words < 1:
+            raise ValueError(f"max_text_words must be >= 1, got {max_text_words}")
         self.config = config
         self.numerical_keys: list[str] = list(dict.fromkeys(numerical_keys))
         self.text_keys: list[str] = list(dict.fromkeys(text_keys))
@@ -688,6 +699,7 @@ class PragmaTokenizer:
             "key_names": list(self.key_names),
             "numerical_keys": list(self.numerical_keys),
             "text_keys": list(self.text_keys),
+            "max_text_words": int(self.max_text_words),
             "quantiles": {
                 k: [float(e) for e in edges] for k, edges in self.quantiles.items()
             },
@@ -736,6 +748,7 @@ class PragmaTokenizer:
             outcome_keys=resolved_outcomes,
             excluded_keys=resolved_excluded,
             unsettled_marker=resolved_marker,
+            max_text_words=int(meta.get("max_text_words", 2)),
         )
         tok.key_names = [str(k) for k in meta["key_names"]]
         tok.key_to_id = {name: idx for idx, name in enumerate(tok.key_names)}

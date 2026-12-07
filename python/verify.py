@@ -514,6 +514,7 @@ def make_canonical_test_cases(
             EventRecord(
                 timestamp=rich_tl.t_eval - 5 * 86400.0,
                 settled_at=rich_tl.t_eval + 3 * 86400.0,
+                is_obligation=True,
                 attrs={
                     "event_type": "INVOICE",
                     "channel": "WEB",
@@ -522,6 +523,20 @@ def make_canonical_test_cases(
                     "memo": "WIRE TRANSFER 12345678",
                     "settlement_status": "PAID",
                     "paid_amount": 500.0,
+                },
+            ),
+            EventRecord(
+                timestamp=rich_tl.t_eval - 2 * 86400.0,
+                settled_at=None,
+                is_obligation=True,
+                attrs={
+                    "event_type": "INVOICE",
+                    "channel": "WEB",
+                    "amount": 75.0,
+                    "fee": 0.0,
+                    "memo": "OPEN OBLIGATION 554433",
+                    "settlement_status": "SHOULD_STRIP",
+                    "paid_amount": 75.0,
                 },
             ),
             EventRecord(
@@ -844,7 +859,10 @@ def main() -> None:
 
     fp32_info = export_rust_weights(model, fp32_path, quantize=False)
     int8_info = export_rust_weights(model, int8_path, quantize=True)
-    export_metadata(metadata_path, config, tokenizer, STAT_NAMES, heads)
+    meta_payload = export_metadata(metadata_path, config, tokenizer, STAT_NAMES, heads)
+    assert meta_payload["max_text_words"] == tokenizer.max_text_words
+    restored_tok = PragmaTokenizer.from_metadata_dict(meta_payload)
+    assert restored_tok.max_text_words == tokenizer.max_text_words
 
     test_cases = make_canonical_test_cases(tokenizer, model, heads, val_tls)
     test_cases_path.write_text(json.dumps({"cases": test_cases}, indent=2) + "\n", encoding="utf-8")

@@ -29,7 +29,7 @@ serde_json = "1"
 axum = { version = "0.8", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 mio = { version = "1.2", optional = true, features = ["os-poll", "net", "os-ext"] }
-rust-pase = { path = "../rust-pase", default-features = false, optional = true }
+rust-pase = { git = "https://github.com/kraudy/rust-pase", rev = "2bfb4270c7a75d9ba3e1c17d39e2c50c22bdbb62", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3
