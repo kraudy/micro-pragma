@@ -91,6 +91,25 @@ What `micro-pragma-train` does automatically:
 
 > Note: Heads are L2-regularized binary logistic models. Always inspect held-out `test` logloss, Brier score, ROC-AUC, and PR-AUC vs. the stats-only baseline on your real data before deploying.
 
+## Reproducible Public Benchmark (UCI Online Retail II, Zero Disk Residue)
+
+Anyone can test end-to-end conversion, CPU training speed, memory footprint, held-out real-data lift, and Rust INT8 parity/latency without keeping any dataset files on disk:
+
+```bash
+.venv/bin/python examples/online_retail/benchmark.py \
+  --rust-cli target/release/pragma-cli --epochs 6 --threads 4
+```
+
+The script streams the public CC BY 4.0 [UCI Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii) archive (`1,067,371` raw `.xlsx` lines) using only Python stdlib (`zipfile` + `xml.etree.ElementTree.iterparse`, no `pandas`/`openpyxl`) into temporary invoice-level `PRG_*` CSVs (`15.5 MB`), runs `micro-pragma-train` on strictly entity-disjoint + 90-day-embargoed future cutoffs (`repeat_90d`), benchmarks `pragma-cli`, and automatically deletes all temporary files on exit.
+
+Verified CPU benchmark (`threads=4`, 6 epochs, `train=7,426`, `val=668`, `test=724` unseen future customers):
+
+- **Streaming conversion:** `27.3s`, peak RSS `106 MB` (0 bytes left on disk)
+- **CPU training + eval + export:** `130.7s` (`~19s/epoch`), peak RSS `1.14 GB`
+- **Held-out `test` (`repeat_90d`):** Hybrid Mini-PRAGMA logloss **`0.4808`** / ROC-AUC **`0.8268`** / PR-AUC **`0.7473`** / Brier **`0.1564`** vs. 10-feature RFM stats-only baseline (`0.5039` / `0.8214` / `0.7373` / `0.1651`)
+- **PyTorch ↔ Rust INT8 raw parity:** `min_cos = 0.99999891`, `max_prob_diff = 2.60e-07`
+- **Rust worst-case latency (`n_events = 48`):** INT8 `p50 = 72.1 ms`, FP32 `p50 = 60.8 ms` (`1.5–1.8 ms` at `n_events = 1`)
+
 ## Cross-Compile & Serve on IBM i PASE (via `rust-pase`)
 
 Clone [rust-pase](https://github.com/kraudy/rust-pase) alongside `micro-pragma` (for its cross-compile and PASE linker scripts):

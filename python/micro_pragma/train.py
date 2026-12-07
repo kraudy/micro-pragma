@@ -181,6 +181,7 @@ class PretrainConfig:
     p_key: float = 0.10
     p_mask_token: float = 0.90
     bucket_jitter: float = 1.5
+    max_events_per_step: int = 1024
     num_threads: int = 4
     seed: int = 42
 
@@ -379,37 +380,76 @@ def pretrain_backbone(
                 p_mask_token=cfg.p_mask_token,
                 generator=torch_gen,
             )
-            if not bool(mask.any().item()):
+            valid_mask = mask & (ve.long() < active_vocab_size)
+            total_masked = int(valid_mask.sum().item())
+            if total_masked == 0:
                 continue
 
             optimizer.zero_grad(set_to_none=True)
 
-            zh, z_evt_tokens, _ = model(
-                ka, va, ta, ke, ve_corrupt, te, ce, need_token_states=True
+            # Adaptive micro-batching caps cumulative active events per backward pass to
+            # prevent multi-GB autograd spikes on long-history CPU buckets (equivalent loss
+            # weighting; dropout draws differ across micro-batch shapes).
+            bsz = int(ka.shape[0])
+            evt_counts = (
+                (ke[:, :, 0] != 0).sum(dim=1).tolist() if ke.shape[1] > 0 else [0] * bsz
             )
-            assert z_evt_tokens is not None
-            logits, coords = head(z_evt_tokens, zh, mask)
-            targets = ve[coords[:, 0], coords[:, 1], coords[:, 2]].long()
+            chunks: list[tuple[int, int]] = []
+            if cfg.max_events_per_step > 0 and sum(evt_counts) > cfg.max_events_per_step and bsz > 1:
+                s0 = 0
+                acc_evts = 0
+                for i, c_evts in enumerate(evt_counts):
+                    if i > s0 and acc_evts + c_evts > cfg.max_events_per_step:
+                        chunks.append((s0, i))
+                        s0 = i
+                        acc_evts = c_evts
+                    else:
+                        acc_evts += c_evts
+                chunks.append((s0, bsz))
+            else:
+                chunks.append((0, bsz))
 
-            # Guard against any out-of-range value token IDs beyond active_vocab_size
-            valid_tgt = targets < active_vocab_size
-            if not bool(valid_tgt.all().item()):
-                logits = logits[valid_tgt]
-                targets = targets[valid_tgt]
-                if targets.numel() == 0:
+            batch_loss_sum = 0.0
+            for s0, s1 in chunks:
+                m_sub = valid_mask[s0:s1]
+                if not bool(m_sub.any().item()):
                     continue
 
-            loss = F.cross_entropy(
-                logits, targets, label_smoothing=cfg.label_smoothing
-            )
-            loss.backward()
+                ke_sub = ke[s0:s1]
+                ve_sub = ve[s0:s1]
+                vc_sub = ve_corrupt[s0:s1]
+                te_sub = te[s0:s1]
+                ce_sub = ce[s0:s1]
+
+                zh, z_evt_tokens, _ = model(
+                    ka[s0:s1],
+                    va[s0:s1],
+                    ta[s0:s1],
+                    ke_sub,
+                    vc_sub,
+                    te_sub,
+                    ce_sub,
+                    need_token_states=True,
+                )
+                assert z_evt_tokens is not None
+                logits, coords = head(z_evt_tokens, zh, m_sub)
+                targets = ve_sub[coords[:, 0], coords[:, 1], coords[:, 2]].long()
+
+                loss_sum_sub = F.cross_entropy(
+                    logits,
+                    targets,
+                    reduction="sum",
+                    label_smoothing=cfg.label_smoothing,
+                )
+                (loss_sum_sub / float(total_masked)).backward()
+                batch_loss_sum += float(loss_sum_sub.item())
+
             torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             optimizer.step()
             scheduler.step()
 
-            n_m = int(targets.numel())
-            loss_sum += float(loss.item()) * n_m
-            masked_total += n_m
+            loss_sum += batch_loss_sum
+            masked_total += total_masked
             global_step += 1
 
         train_loss = loss_sum / max(1, masked_total)

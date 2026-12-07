@@ -229,6 +229,12 @@ class MiniPragmaBackbone(nn.Module):
 
     def encode_profile(self, ka: Tensor, va: Tensor, ta: Tensor) -> Tensor:
         """Encode static profile and lifecycle milestones -> za_usr (B, 1, D)."""
+        non_pad = (ka != 0).any(dim=0).nonzero(as_tuple=False)
+        max_p = int(non_pad[-1].item()) + 1 if non_pad.numel() > 0 else 1
+        if max_p < ka.shape[1]:
+            ka = ka[:, :max_p]
+            va = va[:, :max_p]
+            ta = ta[:, :max_p]
         xa = self.embed_slots(ka, va)
         valid_mask = (ka != 0).clone()
         valid_mask[:, 0] = True
@@ -283,6 +289,13 @@ class MiniPragmaBackbone(nn.Module):
         ve_act = ve.reshape(-1, seq_e)[active_idx]
         ce_act = ce.reshape(-1, self.config.calendar_dim)[active_idx]
 
+        # Trim trailing padded intra-event columns (exact padding invariance; big CPU & RAM win)
+        non_pad_e = (ke_act != 0).any(dim=0).nonzero(as_tuple=False)
+        max_e = int(non_pad_e[-1].item()) + 1 if non_pad_e.numel() > 0 else 1
+        if max_e < seq_e:
+            ke_act = ke_act[:, :max_e]
+            ve_act = ve_act[:, :max_e]
+
         xe = self.embed_slots(ke_act, ve_act)
         tok_mask = (ke_act != 0).clone()
         tok_mask[:, 0] = True
@@ -301,10 +314,10 @@ class MiniPragmaBackbone(nn.Module):
         z_tokens: Optional[Tensor] = None
         if need_token_states:
             zt_flat = torch.zeros(
-                (bsz * max_ne, seq_e, dim), dtype=z_hat.dtype, device=z_hat.device
+                (bsz * max_ne, max_e, dim), dtype=z_hat.dtype, device=z_hat.device
             )
             zt_flat = zt_flat.index_copy(0, active_idx, z_hat)
-            z_tokens = zt_flat.reshape(bsz, max_ne, seq_e, dim)
+            z_tokens = zt_flat.reshape(bsz, max_ne, max_e, dim)
 
         return ze, z_tokens, event_valid
 

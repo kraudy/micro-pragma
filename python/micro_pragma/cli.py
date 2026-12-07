@@ -266,12 +266,27 @@ def main(argv: list[str] | None = None) -> None:
     val_ds = NpzTimelineDataset(tokenizer.encode_dataset(val_tls)) if val_tls else None
     test_ds = NpzTimelineDataset(tokenizer.encode_dataset(test_tls)) if test_tls else None
 
+    # Keep up to 4 diverse held-out timelines for Rust parity check, then free Python timeline lists
+    parity_pool = test_tls or val_tls
+    parity_samples = (
+        sorted(parity_pool, key=lambda t: (-len(t.events), t.entity_id))[:4]
+        if parity_pool
+        else []
+    )
+
+    n_train_count = len(train_tls)
+    n_val_count = len(val_tls)
+    n_test_count = len(test_tls)
+    stat_names = list(loaded.stat_names)
+    head_names = list(loaded.head_names)
+    del loaded, train_tls, val_tls, test_tls, parity_pool
+
     tokenizer_fp = hashlib.sha256(
         json.dumps(
             {
                 "config": config.to_metadata_dict(),
                 "tokenizer": tokenizer.to_metadata_dict(),
-                "train_count": len(train_tls),
+                "train_count": n_train_count,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -301,7 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     p_val = extract_embeddings(model, val_ds, batch_size=args.batch_size) if val_ds is not None else None
     p_test = extract_embeddings(model, test_ds, batch_size=args.batch_size) if test_ds is not None else None
 
-    n_stat = len(loaded.stat_names)
+    n_stat = len(stat_names)
     x_train = train_ds.stats if train_ds.stats is not None else np.zeros((len(train_ds), 0), dtype=np.float32)
     x_val = (
         val_ds.stats
@@ -317,7 +332,7 @@ def main(argv: list[str] | None = None) -> None:
     heads: dict[str, HybridHead] = {}
     head_metrics: dict[str, Any] = {}
 
-    for head_name in loaded.head_names:
+    for head_name in head_names:
         y_tr = train_ds.labels[head_name]
         y_va = val_ds.labels[head_name] if val_ds is not None else None
         y_te = test_ds.labels[head_name] if test_ds is not None else None
@@ -384,13 +399,13 @@ def main(argv: list[str] | None = None) -> None:
 
     fp32_info = export_rust_weights(model, fp32_path, quantize=False)
     int8_info = export_rust_weights(model, int8_path, quantize=True)
-    export_metadata(metadata_path, config, tokenizer, loaded.stat_names, heads)
+    export_metadata(metadata_path, config, tokenizer, stat_names, heads)
 
     metrics_payload: dict[str, Any] = {
         "counts": {
-            "train": len(train_tls),
-            "val": len(val_tls),
-            "test": len(test_tls),
+            "train": n_train_count,
+            "val": n_val_count,
+            "test": n_test_count,
         },
         "vocab": {
             "keys": len(tokenizer.key_names),
@@ -405,7 +420,7 @@ def main(argv: list[str] | None = None) -> None:
         },
     }
 
-    if args.rust_cli is not None and (test_tls or val_tls):
+    if args.rust_cli is not None and parity_samples:
         parity = _run_rust_parity_smoke(
             rust_cli=args.rust_cli,
             metadata_path=metadata_path,
@@ -413,8 +428,8 @@ def main(argv: list[str] | None = None) -> None:
             model=model,
             tokenizer=tokenizer,
             heads=heads,
-            sample_timelines=test_tls or val_tls,
-            stat_names=loaded.stat_names,
+            sample_timelines=parity_samples,
+            stat_names=stat_names,
             out_dir=out_dir,
         )
         metrics_payload["rust_int8_parity"] = parity
