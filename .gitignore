@@ -35,3 +35,7 @@ artifacts/
 .mc/
 
 
+
+# Local training data (Db2 CSV exports) and training output
+data/
+out/
